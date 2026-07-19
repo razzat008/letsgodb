@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 )
 
 const PageSize = 4096 // each page is 4kb
@@ -13,11 +14,12 @@ const MaxCachedPages = 1024 // Limit cache to 512 pages (4MB)
 
 type Pager struct {
 	mu       sync.Mutex
-	file     *os.File          // file the stores data in Disk
-	pages    map[uint32][]byte // in memory cache of page number
-	pageSize int               // 4kb
-	maxPage  int               //number of pages that exists in the disk
-	pageNum  uint32            //to track the pages for allocation
+	file     *os.File
+	pages    map[uint32][]byte
+	pageSize int
+	maxPage  int
+	pageNum  uint32
+	pageReads atomic.Uint64
 }
 
 /*
@@ -68,6 +70,7 @@ If the file is smaller than a full page, the remaining bytes are zeroed out.
 This ensures every page is always PageSize bytes.
 */
 func (p *Pager) ReadPage(pageNum int) ([]byte, error) {
+	p.pageReads.Add(1)
 
 	offset := int64(pageNum) * int64(p.pageSize)
 
@@ -183,4 +186,12 @@ func (p *Pager) File() *os.File {
 // This is used by other packages to iterate over all pages.
 func (p *Pager) PageCount() int {
 	return p.maxPage
+}
+
+func (p *Pager) PageReadCount() uint64 {
+	return p.pageReads.Load()
+}
+
+func (p *Pager) ResetPageReadCount() {
+	p.pageReads.Store(0)
 }
