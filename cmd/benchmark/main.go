@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/razzat008/letsgodb/internal/db"
@@ -19,19 +21,27 @@ const (
 )
 
 func main() {
-	rowCounts := []int{1000, 5000}
+	rowCounts := parseRowCounts(os.Getenv("LETSGODB_BENCH_ROWS"))
 	orders := []string{"sequential", "random"}
 	modes := []bool{false, true} // index off, index on
 
-	outFile, err := os.Create("benchmark_results.csv")
+	outFile, err := os.OpenFile("benchmark_results.csv", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
 		panic(err)
 	}
 	defer outFile.Close()
 
+	fileInfo, err := outFile.Stat()
+	if err != nil {
+		panic(err)
+	}
+	needsHeader := fileInfo.Size() == 0
+
 	w := csv.NewWriter(outFile)
-	w.Write([]string{"rows", "order", "mode", "operation", "avg_time_ns", "avg_page_reads"})
-	w.Flush()
+	if needsHeader {
+		w.Write([]string{"rows", "order", "mode", "operation", "avg_time_ns", "avg_disk_page_reads", "avg_logical_page_accesses"})
+		w.Flush()
+	}
 
 	for _, n := range rowCounts {
 		for _, order := range orders {
@@ -44,7 +54,8 @@ func main() {
 						map[bool]string{true: "on", false: "off"}[mode],
 						r.operation,
 						fmt.Sprint(r.avgTimeNs),
-						fmt.Sprint(r.avgPageReads),
+						fmt.Sprint(r.avgDiskPageReads),
+						fmt.Sprint(r.avgLogicalPageAccesses),
 					})
 				}
 				w.Flush()
@@ -54,12 +65,52 @@ func main() {
 }
 
 type benchResult struct {
-	operation     string
-	avgTimeNs     int64
-	avgPageReads  uint64
+	operation              string
+	avgTimeNs              int64
+	avgDiskPageReads       uint64
+	avgLogicalPageAccesses uint64
+}
+
+func parseRowCounts(raw string) []int {
+	if strings.TrimSpace(raw) == "" {
+		return []int{1000, 5000, 10000}
+	}
+
+	parts := strings.Split(raw, ",")
+	out := make([]int, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		n, err := strconv.Atoi(trimmed)
+		if err != nil || n <= 0 {
+			panic(fmt.Sprintf("invalid row count %q in LETSGODB_BENCH_ROWS", trimmed))
+		}
+		out = append(out, n)
+	}
+
+	if len(out) == 0 {
+		panic("LETSGODB_BENCH_ROWS must include at least one positive integer")
+	}
+
+	return out
+}
+
+func buildBenchmarkKeys(rowCount int) []string {
+	keys := make([]string, rowCount)
+	width := len(fmt.Sprint(rowCount - 1))
+	for i := range keys {
+		keys[i] = fmt.Sprintf("%0*d", width, i)
+	}
+	return keys
 }
 
 func runBenchmark(rowCount int, order string, indexOn bool) []benchResult {
+	if rowCount <= 100 {
+		panic("rowCount must be > 100 to run range benchmarks")
+	}
+
 	dbDir := fmt.Sprintf("data_bench")
 	os.RemoveAll(dbDir)
 	os.MkdirAll(dbDir, 0755)
@@ -73,10 +124,7 @@ func runBenchmark(rowCount int, order string, indexOn bool) []benchResult {
 		panic(err)
 	}
 
-	keys := make([]string, rowCount)
-	for i := range keys {
-		keys[i] = fmt.Sprintf("key%08d", i)
-	}
+	keys := buildBenchmarkKeys(rowCount)
 	insertOrder := make([]int, rowCount)
 	for i := range insertOrder {
 		insertOrder[i] = i
@@ -95,7 +143,7 @@ func runBenchmark(rowCount int, order string, indexOn bool) []benchResult {
 	}
 
 	insertStart := time.Now()
-	pager.ResetPageReadCount()
+	pager.ResetPageCounters()
 	for _, idx := range insertOrder {
 		vals := []string{keys[idx], fmt.Sprint(idx)}
 		pageNum, offset, err := db.InsertRow(pager, vals)
@@ -109,12 +157,13 @@ func runBenchmark(rowCount int, order string, indexOn bool) []benchResult {
 		}
 	}
 	insertTime := time.Since(insertStart).Nanoseconds()
-	insertReads := pager.PageReadCount()
+	insertDiskReads := pager.PageReadCount()
+	insertAccesses := pager.PageAccessCount()
 
 	correctnessCheck(pager, tree, rowCount)
 
 	results := []benchResult{
-		{"insert", insertTime, insertReads},
+		{"insert", insertTime, insertDiskReads, insertAccesses},
 	}
 
 	rng := rand.New(rand.NewSource(123))
@@ -124,35 +173,42 @@ func runBenchmark(rowCount int, order string, indexOn bool) []benchResult {
 	}
 
 	pointTotalTime := int64(0)
-	pointTotalReads := uint64(0)
+	pointTotalDiskReads := uint64(0)
+	pointTotalAccesses := uint64(0)
 	for run := 0; run < lookupRuns; run++ {
 		start := time.Now()
-		pager.ResetPageReadCount()
+		pager.ResetPageCounters()
 		if indexOn {
 			for _, k := range lookupKeys {
 				tree.Search(k)
 			}
 		} else {
+			rows := db.ReadAllRows(pager)
 			for _, k := range lookupKeys {
-				rows := db.ReadAllRows(pager)
 				for _, r := range rows {
 					if r[0] == k {
 						break
 					}
 				}
-				_ = rows
 			}
+			_ = rows
 		}
 		pointTotalTime += time.Since(start).Nanoseconds()
-		pointTotalReads += pager.PageReadCount()
+		pointTotalDiskReads += pager.PageReadCount()
+		pointTotalAccesses += pager.PageAccessCount()
 	}
-	results = append(results, benchResult{"point_lookup", pointTotalTime / int64(lookupRuns), pointTotalReads / uint64(lookupRuns)})
+	results = append(results, benchResult{"point_lookup", pointTotalTime / int64(lookupRuns), pointTotalDiskReads / uint64(lookupRuns), pointTotalAccesses / uint64(lookupRuns)})
 
 	rangeTotalTime := int64(0)
-	rangeTotalReads := uint64(0)
+	rangeTotalDiskReads := uint64(0)
+	rangeTotalAccesses := uint64(0)
 	for run := 0; run < lookupRuns; run++ {
 		start := time.Now()
-		pager.ResetPageReadCount()
+		pager.ResetPageCounters()
+		var rows [][]string
+		if !indexOn {
+			rows = db.ReadAllRows(pager)
+		}
 		for q := 0; q < rangeQueries; q++ {
 			startIdx := rng.Intn(rowCount - 100)
 			startKey := keys[startIdx]
@@ -160,18 +216,17 @@ func runBenchmark(rowCount int, order string, indexOn bool) []benchResult {
 			if indexOn {
 				tree.RangeScan(startKey, endKey)
 			} else {
-				rows := db.ReadAllRows(pager)
 				for _, r := range rows {
 					if r[0] >= startKey && r[0] <= endKey {
 					}
 				}
-				_ = rows
 			}
 		}
 		rangeTotalTime += time.Since(start).Nanoseconds()
-		rangeTotalReads += pager.PageReadCount()
+		rangeTotalDiskReads += pager.PageReadCount()
+		rangeTotalAccesses += pager.PageAccessCount()
 	}
-	results = append(results, benchResult{"range_lookup", rangeTotalTime / int64(lookupRuns), rangeTotalReads / uint64(lookupRuns)})
+	results = append(results, benchResult{"range_lookup", rangeTotalTime / int64(lookupRuns), rangeTotalDiskReads / uint64(lookupRuns), rangeTotalAccesses / uint64(lookupRuns)})
 
 	os.RemoveAll(dbDir)
 	return results

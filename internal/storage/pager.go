@@ -9,17 +9,18 @@ import (
 	"sync/atomic"
 )
 
-const PageSize = 4096 // each page is 4kb
+const PageSize = 4096       // each page is 4kb
 const MaxCachedPages = 1024 // Limit cache to 512 pages (4MB)
 
 type Pager struct {
-	mu       sync.Mutex
-	file     *os.File
-	pages    map[uint32][]byte
-	pageSize int
-	maxPage  int
-	pageNum  uint32
-	pageReads atomic.Uint64
+	mu           sync.Mutex
+	file         *os.File
+	pages        map[uint32][]byte
+	pageSize     int
+	maxPage      int
+	pageNum      uint32
+	pageReads    atomic.Uint64
+	pageAccesses atomic.Uint64
 }
 
 /*
@@ -111,6 +112,8 @@ If the page is not in the cache, it is loaded from disk and cached.
 This is the main entry point for reading/modifying a page in memory.
 */
 func (p *Pager) GetPage(pageNum uint32) ([]byte, error) {
+	p.pageAccesses.Add(1)
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -194,4 +197,17 @@ func (p *Pager) PageReadCount() uint64 {
 
 func (p *Pager) ResetPageReadCount() {
 	p.pageReads.Store(0)
+}
+
+func (p *Pager) PageAccessCount() uint64 {
+	return p.pageAccesses.Load()
+}
+
+func (p *Pager) ResetPageAccessCount() {
+	p.pageAccesses.Store(0)
+}
+
+func (p *Pager) ResetPageCounters() {
+	p.ResetPageReadCount()
+	p.ResetPageAccessCount()
 }
