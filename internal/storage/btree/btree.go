@@ -31,33 +31,78 @@ func (t *BTree) Search(key string) (RowPointer, bool, error) {
 	if !t.hasRoot {
 		return RowPointer{}, false, nil
 	}
-	return t.search(key)
+	pageData, _, err := t.findLeaf(key)
+	if err != nil {
+		return RowPointer{}, false, err
+	}
+	node, err := DeserializeNode(pageData)
+	if err != nil {
+		return RowPointer{}, false, err
+	}
+	idx := findKeyIndex(node.Keys, key)
+	if idx < len(node.Keys) && node.Keys[idx] == key {
+		return node.Values[idx], true, nil
+	}
+	return RowPointer{}, false, nil
 }
 
-func (t *BTree) search(key string) (RowPointer, bool, error) {
+// findLeaf descends from root to the leaf page that would contain key.
+// Returns the leaf page data and the leaf page number.
+func (t *BTree) findLeaf(key string) ([]byte, uint32, error) {
 	pageNum := t.rootPage
 	for {
 		pageData, err := t.pager.GetPage(pageNum)
 		if err != nil {
-			return RowPointer{}, false, err
+			return nil, 0, err
 		}
-
 		node, err := DeserializeNode(pageData)
 		if err != nil {
-			return RowPointer{}, false, err
+			return nil, 0, err
 		}
-
 		if node.IsLeaf {
-			idx := findKeyIndex(node.Keys, key)
-			if idx < len(node.Keys) && node.Keys[idx] == key {
-				return node.Values[idx], true, nil
-			}
-			return RowPointer{}, false, nil
+			return pageData, pageNum, nil
 		}
-
 		childIdx := findChildIndex(node.Keys, key)
 		pageNum = node.Children[childIdx]
 	}
+}
+
+func (t *BTree) RangeScan(startKey, endKey string) ([]RowPointer, error) {
+	if !t.hasRoot {
+		return nil, nil
+	}
+
+	pageData, pageNum, err := t.findLeaf(startKey)
+	if err != nil {
+		return nil, err
+	}
+
+	var results []RowPointer
+	for {
+		node, err := DeserializeNode(pageData)
+		if err != nil {
+			return nil, err
+		}
+
+		startIdx := findKeyIndex(node.Keys, startKey)
+		for i := startIdx; i < len(node.Keys); i++ {
+			if node.Keys[i] > endKey {
+				return results, nil
+			}
+			results = append(results, node.Values[i])
+		}
+
+		if node.NextLeaf == 0 {
+			break
+		}
+		pageNum = node.NextLeaf
+		pageData, err = t.pager.GetPage(pageNum)
+		if err != nil {
+			return nil, err
+		}
+		startKey = ""
+	}
+	return results, nil
 }
 
 type pathEntry struct {
