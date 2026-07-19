@@ -310,6 +310,43 @@ func TestTreeHeightLogarithmic(t *testing.T) {
 	}
 }
 
+func TestSearchPageAccessMatchesTreeHeight(t *testing.T) {
+	tree, pager, cleanup := newTestBTree(t)
+	defer cleanup()
+
+	n := 1000
+	for i := 0; i < n; i++ {
+		key := paddedKey(i)
+		if err := tree.Insert(key, RowPointer{PageNum: 1, Offset: uint16(i)}); err != nil {
+			t.Fatalf("insert %q: %v", key, err)
+		}
+	}
+
+	height := computeHeight(pager, tree.RootPage())
+	if height == 0 {
+		t.Fatalf("computed height is 0")
+	}
+
+	samples := []string{paddedKey(0), paddedKey(n / 2), paddedKey(n - 1)}
+	for _, key := range samples {
+		pager.ResetPageCounters()
+		_, found, err := tree.Search(key)
+		if err != nil {
+			t.Fatalf("search %q: %v", key, err)
+		}
+		if !found {
+			t.Fatalf("expected to find %q", key)
+		}
+		accesses := pager.PageAccessCount()
+		if accesses == 0 {
+			t.Fatalf("expected non-zero page accesses for %q", key)
+		}
+		if accesses > uint64(height+1) {
+			t.Fatalf("search %q used %d page accesses, expected <= %d (height=%d)", key, accesses, height+1, height)
+		}
+	}
+}
+
 func computeHeight(pager *storage.Pager, pageNum uint32) int {
 	data, err := pager.GetPage(pageNum)
 	if err != nil {
