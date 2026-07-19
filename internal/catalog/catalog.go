@@ -10,9 +10,10 @@ import (
 
 // TableSchema represents the schema of a table (name and columns).
 type TableSchema struct {
-	Name       string   `json:"name"`
-	Columns    []string `json:"columns"`
-	PrimaryKey string   `json:"primary_key"` 
+	Name          string   `json:"name"`
+	Columns       []string `json:"columns"`
+	PrimaryKey    string   `json:"primary_key"`
+	IndexRootPage uint32   `json:"index_root_page"`
 }
 
 // Catalog manages table schemas and persists them to a catalog file.
@@ -107,6 +108,35 @@ func (c *Catalog) ListTables() []*TableSchema {
 		return nil
 	}
 	return schemas
+}
+
+// SetIndexRootPage updates the B+Tree index root page for a table and rewrites the catalog file.
+func (c *Catalog) SetIndexRootPage(name string, rootPage uint32) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	schema, exists := c.tables[name]
+	if !exists {
+		return fmt.Errorf("table %q does not exist", name)
+	}
+	schema.IndexRootPage = rootPage
+
+	file, err := os.OpenFile(c.filename, os.O_WRONLY|os.O_TRUNC|os.O_CREATE, 0644)
+	if err != nil {
+		return fmt.Errorf("failed to open catalog file for rewriting: %w", err)
+	}
+	defer file.Close()
+
+	for _, s := range c.tables {
+		data, err := json.Marshal(s)
+		if err != nil {
+			return fmt.Errorf("failed to marshal schema: %w", err)
+		}
+		if _, err := file.Write(append(data, '\n')); err != nil {
+			return fmt.Errorf("failed to write schema to catalog: %w", err)
+		}
+	}
+	return nil
 }
 
 // DropTable removes a table schema from the catalog and updates the catalog file.

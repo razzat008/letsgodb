@@ -42,8 +42,8 @@ func DeserializeRow(data []byte) ([]string, int) {
 }
 
 // InsertRow appends a row to the last page with space, or allocates a new page if needed.
-// Returns the page number where the row was written.
-func InsertRow(pager *storage.Pager, values []string) (uint32, error) {
+// Returns the page number, byte offset, and error.
+func InsertRow(pager *storage.Pager, values []string) (uint32, uint16, error) {
 	rowBytes := SerializeRow(values)
 	var pageNum uint32 = 0
 	if pager.PageCount() == 0 {
@@ -51,10 +51,9 @@ func InsertRow(pager *storage.Pager, values []string) (uint32, error) {
 	}
 	page, err := pager.GetPage(pageNum)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
-	// Find offset: scan for first zero byte (simple, not robust for deletes)
 	offset := 0
 	for offset < storage.PageSize {
 		if page[offset] == 0 {
@@ -71,13 +70,13 @@ func InsertRow(pager *storage.Pager, values []string) (uint32, error) {
 		pageNum = pager.AllocatePage()
 		page, err = pager.GetPage(pageNum)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		offset = 0
 	}
 	copy(page[offset:], rowBytes)
 	err = pager.FlushPage(pageNum, page)
-	return pageNum, err
+	return pageNum, uint16(offset), err
 }
 
 // ReadAllRows reads all rows from all pages in the pager.

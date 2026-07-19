@@ -6,35 +6,29 @@ import (
 )
 
 func TestCatalogBasicUsage(t *testing.T) {
-	// Use a temporary file for testing
 	testFile := "test_catalog.db"
 	defer os.Remove(testFile)
 
-	// Create a new catalog
 	cat, err := NewCatalog(testFile)
 	if err != nil {
 		t.Fatalf("Failed to create catalog: %v", err)
 	}
 
-	// Add a table
 	err = cat.AddTable("users", []string{"id", "name", "email"})
 	if err != nil {
 		t.Fatalf("Failed to add table: %v", err)
 	}
 
-	// Add another table
 	err = cat.AddTable("posts", []string{"id", "user_id", "content"})
 	if err != nil {
 		t.Fatalf("Failed to add table: %v", err)
 	}
 
-	// Try to add duplicate table
 	err = cat.AddTable("users", []string{"id", "name"})
 	if err == nil {
 		t.Errorf("Expected error when adding duplicate table, got nil")
 	}
 
-	// GetTable should return correct schema
 	users := cat.GetTable("users")
 	if users == nil {
 		t.Fatalf("GetTable returned nil for 'users'")
@@ -51,13 +45,11 @@ func TestCatalogBasicUsage(t *testing.T) {
 		t.Errorf("GetTable returned wrong schema for 'posts': %+v", posts)
 	}
 
-	// ListTables should return both tables
 	all := cat.ListTables()
 	if len(all) != 2 {
 		t.Errorf("Expected 2 tables, got %d", len(all))
 	}
 
-	// Re-open catalog and check persistence
 	cat2, err := NewCatalog(testFile)
 	if err != nil {
 		t.Fatalf("Failed to re-open catalog: %v", err)
@@ -69,5 +61,39 @@ func TestCatalogBasicUsage(t *testing.T) {
 	posts2 := cat2.GetTable("posts")
 	if posts2 == nil || posts2.Name != "posts" {
 		t.Errorf("Catalog did not persist 'posts' table")
+	}
+}
+
+func TestIndexRootPageRoundTrip(t *testing.T) {
+	testFile := "test_catalog_index.db"
+	defer os.Remove(testFile)
+
+	cat, err := NewCatalog(testFile)
+	if err != nil {
+		t.Fatalf("NewCatalog: %v", err)
+	}
+
+	err = cat.AddTable("test", []string{"id", "value"})
+	if err != nil {
+		t.Fatalf("AddTable: %v", err)
+	}
+
+	err = cat.SetIndexRootPage("test", 42)
+	if err != nil {
+		t.Fatalf("SetIndexRootPage: %v", err)
+	}
+
+	schema := cat.GetTable("test")
+	if schema.IndexRootPage != 42 {
+		t.Fatalf("expected IndexRootPage=42, got %d", schema.IndexRootPage)
+	}
+
+	cat2, err := NewCatalog(testFile)
+	if err != nil {
+		t.Fatalf("Re-open: %v", err)
+	}
+	schema2 := cat2.GetTable("test")
+	if schema2.IndexRootPage != 42 {
+		t.Fatalf("IndexRootPage not persisted: expected 42, got %d", schema2.IndexRootPage)
 	}
 }

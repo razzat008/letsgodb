@@ -11,6 +11,7 @@ import (
 	catalog "github.com/razzat008/letsgodb/internal/catalog"
 	"github.com/razzat008/letsgodb/internal/db"
 	"github.com/razzat008/letsgodb/internal/storage"
+	"github.com/razzat008/letsgodb/internal/storage/btree"
 )
 
 // to print help message
@@ -37,6 +38,92 @@ func printHelpall() {
 	println("  -> `INSERT INTO tablename (column1, column2) VALUES (value1, value2);`")
 	println("  -> `SHOW DATABASES;`")
 	println("  -> `LIST TABLE; `")
+}
+
+func useIndex() bool {
+	return os.Getenv("LETSGODB_USE_INDEX") != "0"
+}
+
+// newBTreeForTable opens a pager for the table file and creates a BTree wrapper.
+func newBTreeForTable(dbName, tableName string, rootPage uint32) (*btree.BTree, error) {
+	tablePath := filepath.Join("data", dbName, tableName+".db")
+	pager, err := storage.NewPager(tablePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open table file for btree: %w", err)
+	}
+	return btree.NewBTree(pager, rootPage), nil
+}
+
+func tryIndexSelect(tree *btree.BTree, tablePath string, schema *catalog.TableSchema, s *par.SelectStatement) [][]string {
+	cond, ok := s.Where.(*par.Condition)
+	if !ok {
+		return nil
+	}
+	if cond.Column != schema.PrimaryKey {
+		return nil
+	}
+	trimmed := cond.Value
+	if len(trimmed) >= 2 && trimmed[0] == '\'' && trimmed[len(trimmed)-1] == '\'' {
+		trimmed = trimmed[1 : len(trimmed)-1]
+	}
+
+	switch cond.Operator {
+	case "=":
+		ptr, found, err := tree.Search(trimmed)
+		if err != nil || !found {
+			return nil
+		}
+		pager, perr := storage.NewPager(tablePath)
+		if perr != nil {
+			return nil
+		}
+		page, gerr := pager.GetPage(ptr.PageNum)
+		if gerr != nil {
+			return nil
+		}
+		vals, _ := db.DeserializeRow(page[ptr.Offset:])
+		if vals == nil {
+			return nil
+		}
+		return [][]string{vals}
+	case ">", ">=", "<", "<=":
+		var startKey, endKey string
+		switch cond.Operator {
+		case ">":
+			startKey = trimmed + "\x00"
+			endKey = "\xff"
+		case ">=":
+			startKey = trimmed
+			endKey = "\xff"
+		case "<":
+			startKey = ""
+			endKey = trimmed
+		case "<=":
+			startKey = ""
+			endKey = trimmed + "\xff"
+		}
+		ptrs, err := tree.RangeScan(startKey, endKey)
+		if err != nil || len(ptrs) == 0 {
+			return nil
+		}
+		pager, perr := storage.NewPager(tablePath)
+		if perr != nil {
+			return nil
+		}
+		var rows [][]string
+		for _, ptr := range ptrs {
+			page, gerr := pager.GetPage(ptr.PageNum)
+			if gerr != nil {
+				continue
+			}
+			vals, _ := db.DeserializeRow(page[ptr.Offset:])
+			if vals != nil {
+				rows = append(rows, vals)
+			}
+		}
+		return rows
+	}
+	return nil
 }
 
 // ExecuteStatement handles parsed statements and interacts with the catalog and row storage.
@@ -74,13 +161,34 @@ func ExecuteStatement(stmt par.Statement, currentDB *string, cat **catalog.Catal
 		*currentDB = s.DatabaseName
 		fmt.Printf("Switched to database '%s'.\n", s.DatabaseName)
 	case *par.CreateTableStatement:
-		// CREATE TABLE
 		if *currentDB == "" {
 			return fmt.Errorf("no database selected. Use CREATE DATABASE and USE first.")
 		}
 		err := (*cat).AddTable(s.TableName, s.Columns)
 		if err != nil {
 			return fmt.Errorf("CREATE TABLE failed: %w", err)
+		}
+		tablePath := filepath.Join("data", *currentDB, s.TableName+".db")
+		tpager, tpagerErr := storage.NewPager(tablePath)
+		if tpagerErr != nil {
+			return fmt.Errorf("failed to create table file: %w", tpagerErr)
+		}
+		rootPage := tpager.AllocatePage()
+		emptyLeaf := &btree.Node{
+			IsLeaf:   true,
+			Keys:     []string{},
+			Values:   []btree.RowPointer{},
+			NextLeaf: 0,
+		}
+		data, serr := btree.SerializeNode(emptyLeaf)
+		if serr != nil {
+			return fmt.Errorf("failed to serialize empty leaf: %w", serr)
+		}
+		if werr := tpager.FlushPage(rootPage, data); werr != nil {
+			return fmt.Errorf("failed to write empty leaf page: %w", werr)
+		}
+		if err := (*cat).SetIndexRootPage(s.TableName, rootPage); err != nil {
+			return fmt.Errorf("failed to set index root page: %w", err)
 		}
 		fmt.Println("Table created:", s.TableName)
 	case *par.ListTablesStatement:
@@ -135,7 +243,6 @@ func ExecuteStatement(stmt par.Statement, currentDB *string, cat **catalog.Catal
 
 		return fmt.Errorf("DROP: no table or database specified")
 	case *par.SelectStatement:
-		// SELECT
 		if *currentDB == "" {
 			return fmt.Errorf("no database selected. Use CREATE DATABASE and USE first.")
 		}
@@ -143,42 +250,66 @@ func ExecuteStatement(stmt par.Statement, currentDB *string, cat **catalog.Catal
 		if schema == nil {
 			return fmt.Errorf("table %q does not exist", s.Table)
 		}
-		// Validate columns (skip if SELECT *)
 		if !(len(s.Columns) == 1 && s.Columns[0] == "*") {
 			if !db.ColumnsExist(schema.Columns, s.Columns) {
 				return fmt.Errorf("one or more selected columns do not exist in table %q", s.Table)
 			}
 		}
-		tablePath := filepath.Join("data", *currentDB, s.Table+".db")
-		pager, pagerErr := storage.NewPager(tablePath)
-		if pagerErr != nil {
-			return fmt.Errorf("failed to open table file: %w", pagerErr)
+		tree, treeErr := newBTreeForTable(*currentDB, s.Table, schema.IndexRootPage)
+		if treeErr != nil {
+			return treeErr
 		}
-		rows := db.ReadAllRows(pager)
-		// Print header
-		fmt.Println(schema.Columns)
-		for _, row := range rows {
-			if s.Where != nil && !db.EvalWhere(s.Where, schema.Columns, row) { // Skip rows that don't match the WHERE condition
-				continue
+		useIdx := useIndex() && s.Where != nil
+		tablePath := filepath.Join("data", *currentDB, s.Table+".db")
+
+		var rows [][]string
+		if useIdx {
+			rows = tryIndexSelect(tree, tablePath, schema, s)
+		}
+		if rows == nil || !useIdx {
+			pager, pagerErr := storage.NewPager(tablePath)
+			if pagerErr != nil {
+				return fmt.Errorf("failed to open table file: %w", pagerErr)
 			}
-			// SELECT *: print all columns
-			if len(s.Columns) == 1 && s.Columns[0] == "*" {
-				fmt.Println(row)
-			} else {
-				// Print only requested columns
-				var selected []string
-				for _, col := range s.Columns {
-					for i, schemaCol := range schema.Columns {
-						if col == schemaCol && i < len(row) {
-							selected = append(selected, row[i])
+			rows = db.ReadAllRows(pager)
+			fmt.Println(schema.Columns)
+			for _, row := range rows {
+				if s.Where != nil && !db.EvalWhere(s.Where, schema.Columns, row) {
+					continue
+				}
+				if len(s.Columns) == 1 && s.Columns[0] == "*" {
+					fmt.Println(row)
+				} else {
+					var selected []string
+					for _, col := range s.Columns {
+						for i, schemaCol := range schema.Columns {
+							if col == schemaCol && i < len(row) {
+								selected = append(selected, row[i])
+							}
 						}
 					}
+					fmt.Println(selected)
 				}
-				fmt.Println(selected)
+			}
+		} else {
+			fmt.Println(schema.Columns)
+			for _, row := range rows {
+				if len(s.Columns) == 1 && s.Columns[0] == "*" {
+					fmt.Println(row)
+				} else {
+					var selected []string
+					for _, col := range s.Columns {
+						for i, schemaCol := range schema.Columns {
+							if col == schemaCol && i < len(row) {
+								selected = append(selected, row[i])
+							}
+						}
+					}
+					fmt.Println(selected)
+				}
 			}
 		}
 	case *par.InsertStatement:
-		// INSERT
 		if *currentDB == "" {
 			return fmt.Errorf("no database selected. Use CREATE DATABASE and USE first.")
 		}
@@ -186,16 +317,13 @@ func ExecuteStatement(stmt par.Statement, currentDB *string, cat **catalog.Catal
 		if schema == nil {
 			return fmt.Errorf("table %q does not exist", s.Table)
 		}
-		// Validate columns
 		if !db.ColumnsMatch(schema.Columns, s.Columns) {
 			return fmt.Errorf("column mismatch: expected %v, got %v", schema.Columns, s.Columns)
 		}
-		// Flatten [][]string to []string for storage
 		var flatValues []string
 		for _, v := range s.Values {
 			flatValues = append(flatValues, v...)
 		}
-		// primary key Implemenation
 		pkIndex := -1
 		for i, col := range schema.Columns {
 			if col == schema.PrimaryKey {
@@ -209,17 +337,45 @@ func ExecuteStatement(stmt par.Statement, currentDB *string, cat **catalog.Catal
 			return fmt.Errorf("failed to open table file: %w", pagerErr)
 		}
 		if pkIndex != -1 {
-			rows := db.ReadAllRows(pager)
 			newPK := flatValues[pkIndex]
-			for _, row := range rows {
-				if row[pkIndex] == newPK {
+			if useIndex() {
+				tree, treeErr := newBTreeForTable(*currentDB, s.Table, schema.IndexRootPage)
+				if treeErr != nil {
+					return treeErr
+				}
+				_, found, serr := tree.Search(newPK)
+				if serr != nil {
+					return fmt.Errorf("index search failed: %w", serr)
+				}
+				if found {
 					return fmt.Errorf("duplicate primary key value '%s' for column '%s'", newPK, schema.PrimaryKey)
 				}
+			} else {
+				rows := db.ReadAllRows(pager)
+				for _, row := range rows {
+					if row[pkIndex] == newPK {
+						return fmt.Errorf("duplicate primary key value '%s' for column '%s'", newPK, schema.PrimaryKey)
+					}
+				}
 			}
-			// Insert only if no duplicate
-			_, err := db.InsertRow(pager, flatValues)
+			pageNum, offset, err := db.InsertRow(pager, flatValues)
 			if err != nil {
 				return fmt.Errorf("failed to insert row: %w", err)
+			}
+			if useIndex() {
+				tree, treeErr := newBTreeForTable(*currentDB, s.Table, schema.IndexRootPage)
+				if treeErr != nil {
+					return treeErr
+				}
+				rp := btree.RowPointer{PageNum: pageNum, Offset: offset}
+				if ierr := tree.Insert(newPK, rp); ierr != nil {
+					return fmt.Errorf("index insert failed: %w", ierr)
+				}
+				if tree.RootPage() != schema.IndexRootPage {
+					if cerr := (*cat).SetIndexRootPage(s.Table, tree.RootPage()); cerr != nil {
+						return fmt.Errorf("failed to update index root page: %w", cerr)
+					}
+				}
 			}
 			fmt.Println("Row inserted!")
 		}
