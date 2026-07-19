@@ -85,7 +85,12 @@ func build3LevelTree(t *testing.T, pager *storage.Pager) uint32 {
 }
 
 func TestSearch(t *testing.T) {
-	tmpFile := "test_btree_search.db"
+	f, err := os.CreateTemp("", "btree_search_*.db")
+	if err != nil {
+		t.Fatalf("CreateTemp: %v", err)
+	}
+	tmpFile := f.Name()
+	f.Close()
 	defer os.Remove(tmpFile)
 
 	pager, err := storage.NewPager(tmpFile)

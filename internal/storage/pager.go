@@ -131,6 +131,10 @@ func (p *Pager) WritePage(pageNum int, data []byte) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	return p.writePageLocked(pageNum, data)
+}
+
+func (p *Pager) writePageLocked(pageNum int, data []byte) error {
 	if len(data) > PageSize {
 		return fmt.Errorf("data exceeds page size")
 	}
@@ -143,9 +147,11 @@ FlushPage writes the given page data to disk at the specified page number.
 This is a wrapper around WritePage for convenience.
 */
 func (p *Pager) FlushPage(pageNum uint32, data []byte) error {
-	// Remove from cache after flushing to free memory
-	// delete(p.pages, pageNum)
-	return p.WritePage(int(pageNum), data)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.pages[pageNum] = data
+	return p.writePageLocked(int(pageNum), data)
 }
 
 /*
