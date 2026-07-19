@@ -5,12 +5,14 @@ package storage
 import (
 	"fmt"
 	"os"
+	"sync"
 )
 
 const PageSize = 4096 // each page is 4kb
 const MaxCachedPages = 1024 // Limit cache to 512 pages (4MB)
 
 type Pager struct {
+	mu       sync.Mutex
 	file     *os.File          // file the stores data in Disk
 	pages    map[uint32][]byte // in memory cache of page number
 	pageSize int               // 4kb
@@ -27,13 +29,17 @@ Note:
 	basically set up the Pager and
 	it works like a constructor as it is called once
 */
-func NewPager(filename string) *Pager {
+func NewPager(filename string) (*Pager, error) {
 	file, err := os.OpenFile(filename, os.O_RDWR|os.O_CREATE, 0644)
 	if err != nil {
-		panic(fmt.Sprintf("failed to open file: %v", err))
+		return nil, fmt.Errorf("failed to open file: %w", err)
 	}
 
-	fileInfo, _ := file.Stat()
+	fileInfo, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, fmt.Errorf("failed to stat file: %w", err)
+	}
 	fileSize := fileInfo.Size()
 	maxPage := int(fileSize / int64(PageSize))
 
@@ -42,7 +48,7 @@ func NewPager(filename string) *Pager {
 		pages:    make(map[uint32][]byte),
 		pageSize: PageSize,
 		maxPage:  maxPage,
-	}
+	}, nil
 }
 
 // evictPage removes a random page from cache when we hit the limit
@@ -101,31 +107,30 @@ GetPage returns the page with the given page number.
 If the page is not in the cache, it is loaded from disk and cached.
 This is the main entry point for reading/modifying a page in memory.
 */
-func (p *Pager) GetPage(pageNum uint32) []byte {
-	//if the page is already in cache it returns immediately since no need to
-	// extract from disk
+func (p *Pager) GetPage(pageNum uint32) ([]byte, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	if page, ok := p.pages[pageNum]; ok {
-		return page
+		return page, nil
 	}
 
-	// Check if we need to evict a page first
 	p.evictPage()
 
-	//if it is still in disk it class the ReadPage function to do the thing
-	// ReadPage does, to store data in bytes in page variable
 	page, err := p.ReadPage(int(pageNum))
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
-	//The page is stored in the pages map so future requests for the same
-	//page can be served from memory (faster).
 	p.pages[pageNum] = page
-	return page
+	return page, nil
 }
 
 // WritePage writes the given data to the specified page number on disk.
 // The data slice must be exactly PageSize bytes.
 func (p *Pager) WritePage(pageNum int, data []byte) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	if len(data) > PageSize {
 		return fmt.Errorf("data exceeds page size")
 	}
@@ -149,11 +154,13 @@ and returns that page number. The new page is also cached in memory.
 This should be called whenever a new row or B+Tree node needs to be stored.
 */
 func (p *Pager) AllocatePage() uint32 {
-	// Check if we need to evict a page first
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	p.evictPage()
-	
+
 	pageNum := uint32(p.maxPage)
-	p.maxPage++ // Increment the page count for the next allocation
+	p.maxPage++
 	p.pages[pageNum] = make([]byte, PageSize)
 	return uint32(pageNum)
 }

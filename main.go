@@ -150,7 +150,10 @@ func ExecuteStatement(stmt par.Statement, currentDB *string, cat **catalog.Catal
 			}
 		}
 		tablePath := filepath.Join("data", *currentDB, s.Table+".db")
-		pager := storage.NewPager(tablePath)
+		pager, pagerErr := storage.NewPager(tablePath)
+		if pagerErr != nil {
+			return fmt.Errorf("failed to open table file: %w", pagerErr)
+		}
 		rows := db.ReadAllRows(pager)
 		// Print header
 		fmt.Println(schema.Columns)
@@ -201,7 +204,10 @@ func ExecuteStatement(stmt par.Statement, currentDB *string, cat **catalog.Catal
 			}
 		}
 		tablePath := filepath.Join("data", *currentDB, s.Table+".db")
-		pager := storage.NewPager(tablePath)
+		pager, pagerErr := storage.NewPager(tablePath)
+		if pagerErr != nil {
+			return fmt.Errorf("failed to open table file: %w", pagerErr)
+		}
 		if pkIndex != -1 {
 			rows := db.ReadAllRows(pager)
 			newPK := flatValues[pkIndex]
