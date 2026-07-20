@@ -1,6 +1,9 @@
 # letsgodb
 A database built from scratch in Go.
 
+> [!WARNING]
+> Some recent changes to this project might have affected this readme; making it outdated.   
+
 # Running the project
 Install go
 ```bash
